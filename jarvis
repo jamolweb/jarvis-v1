@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """jarvis - a double clap or a spoken wake phrase runs a command of your choice.
 
-One pw-record stream (raw s16le mono 16 kHz). Idle cost is a max() per 16 ms
+One capture stream (raw s16le mono 16 kHz). Idle cost is a max() per 16 ms
 frame; speech-to-text runs only on a captured speech segment, never continuously.
+
+Linux out of the box; macOS and Windows by pointing JARVIS_REC_CMD and
+JARVIS_PLAY_CMD at their own audio tools. See the README.
 """
-import difflib, os, re, shlex, subprocess, sys, wave
+import difflib, os, re, shlex, shutil, subprocess, sys, wave
 from array import array
 from collections import deque
 
@@ -30,7 +33,7 @@ def cfg(key, default=""):
 RATE, FRAME = 16000, 256                          # 16 ms frames
 ACTION = cfg("ACTION")                            # shell command a trigger runs
 GUARD = cfg("GUARD")                              # exit 0 = already running, skip
-MIC = cfg("MIC")                                  # pw-record --target, "" = default source
+MIC = cfg("MIC")                                  # capture device, "" = system default
 PHRASE = cfg("PHRASE", "wake up daddys home").lower()
 MATCH = float(cfg("MATCH", "0.65"))               # fuzzy: small models mishear words
 GREETING = cfg("GREETING", "Welcome home sir")
@@ -39,6 +42,9 @@ TTS_VOICE = cfg("TTS_VOICE", "en_GB-alan-medium")
 STT_MODEL = os.path.expanduser(cfg("STT_MODEL", f"{SHARE}/ggml-tiny.en.bin"))
 STT_CMD = cfg("STT_CMD", "whisper-cli --model {model} --file {wav} "
                          "--no-timestamps --language en")
+REC_CMD = cfg("REC_CMD", f"pw-record --rate {RATE} --channels 1 --format s16 "
+              + (f"--target {shlex.quote(MIC)} " if MIC else "") + "-")
+PLAY_CMD = cfg("PLAY_CMD", "pw-play {wav}")
 
 # --- calibration knobs (mic and room dependent, see --doctor) ----------------
 MIN_PEAK = int(cfg("CLAP_MIN_PEAK", "7000"))      # clap loudness floor
@@ -94,8 +100,7 @@ def transcribe(pcm):
 def have_stt():
     """No engine installed is a supported setup: claps still work, voice is off."""
     if not hasattr(have_stt, "ok"):
-        have_stt.ok = bool(subprocess.run(["sh", "-c", f"command -v {STT_CMD.split()[0]}"],
-                                          capture_output=True).stdout)
+        have_stt.ok = bool(shutil.which(STT_CMD.split()[0]))
         if not have_stt.ok:
             print(f"jarvis: {STT_CMD.split()[0]} not found, wake phrase disabled", flush=True)
     return have_stt.ok
@@ -103,7 +108,7 @@ def have_stt():
 def heard(path):
     """Transcript only: engines print their own info lines above it on stdout."""
     cmd = STT_CMD.format(wav=shlex.quote(path), model=shlex.quote(STT_MODEL))
-    out = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True).stdout
+    out = subprocess.run(cmd, shell=True, capture_output=True, text=True).stdout
     return (out.strip().splitlines() or [""])[-1]
 
 def score(text, phrase=None):
@@ -114,22 +119,32 @@ def score(text, phrase=None):
                 for k in (n - 1, n, n + 1) for i in range(max(1, len(w) - k + 1))), default=0)
 
 def mic():
-    cmd = ["pw-record", "--rate", str(RATE), "--channels", "1", "--format", "s16"]
-    cmd += (["--target", MIC] if MIC else []) + ["-"]
-    p = subprocess.Popen(cmd, stdout=subprocess.PIPE)
-    n = 0
+    """The recorder must write raw signed 16-bit mono PCM at RATE to stdout."""
+    p = subprocess.Popen(REC_CMD, shell=True, stdout=subprocess.PIPE)
+    n, silent = 0, 0
     while (chunk := p.stdout.read(FRAME * 2)) and len(chunk) == FRAME * 2:
         a = array("h"); a.frombytes(chunk)
         n += FRAME
-        yield n / RATE, max(max(a), -min(a)), chunk
+        peak = max(max(a), -min(a))
+        silent = silent + 1 if peak == 0 else 0    # a muted source is not quiet, it is 0
+        if silent == int(60 * RATE / FRAME):
+            notify("Microphone silent for a minute", "Muted, or capturing the wrong device?")
+        yield n / RATE, peak, chunk
 
 def greet():
     """Spoken ack. Blocks until the wav finishes: an action that spawns a pile of
-    processes would otherwise starve pw-play and the line would land late."""
+    processes would otherwise starve the player and the line would land late."""
     if os.path.exists(GREET_WAV):
-        subprocess.run(["pw-play", GREET_WAV], timeout=10)
+        subprocess.run(PLAY_CMD.format(wav=shlex.quote(GREET_WAV)), shell=True, timeout=30)
     elif GREETING:
-        subprocess.Popen(["notify-send", "-a", "jarvis", GREETING])
+        notify("jarvis", GREETING)
+
+def notify(title, body):
+    """Desktop notification where there is one, stdout where there is not."""
+    try:
+        subprocess.Popen(["notify-send", "-a", "jarvis", title, body])
+    except OSError:
+        print(f"jarvis: {title} - {body}", flush=True)
 
 def say(text):
     """Render the greeting once with piper, so triggering it later costs nothing."""
@@ -141,7 +156,7 @@ def say(text):
 
 def blocked():
     """True if the guard command says the action is already running."""
-    return bool(GUARD) and subprocess.run(["sh", "-c", GUARD],
+    return bool(GUARD) and subprocess.run(GUARD, shell=True,
                                           capture_output=True).returncode == 0
 
 def run(reason):
@@ -149,13 +164,16 @@ def run(reason):
         print("jarvis: JARVIS_ACTION is unset, nothing to run", flush=True)
         return
     greet()
-    subprocess.Popen(["sh", "-c", ACTION], env={**os.environ, "JARVIS_TRIGGER": reason})
+    subprocess.Popen(ACTION, shell=True, env={**os.environ, "JARVIS_TRIGGER": reason})
 
 def doctor():
     """Measure this mic and print thresholds that fit it. Mute is the #1 cause of
     'it stopped working', and a saturated input gain is the #2."""
-    vol = subprocess.run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SOURCE@"],
-                         capture_output=True, text=True).stdout.strip()
+    try:
+        vol = subprocess.run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SOURCE@"],
+                             capture_output=True, text=True).stdout.strip()
+    except OSError:
+        vol = ""
     print(vol or "wpctl not found, skipping volume check")
     if "MUTED" in vol:
         print("  !! microphone is MUTED - nothing can trigger until you unmute it")
@@ -213,7 +231,6 @@ if __name__ == "__main__":
     else:
         for reason in events(mic(), transcribe):
             if blocked():
-                subprocess.Popen(["notify-send", "-a", "jarvis",
-                                  "Already running", f"{reason} ignored."])
+                notify("Already running", f"{reason} ignored.")
             else:
                 run(reason)

@@ -3,10 +3,12 @@
 Clap twice, or say a wake phrase, and your laptop runs a command.
 
 No cloud, no account, no always-on transcription. It is one Python file with no
-dependencies outside the standard library, listening to a single PipeWire
-capture stream. Idle cost is one `max()` per 16 ms of audio — about 0.3% of a
-core and 16 MB of RAM. Speech recognition only ever runs on a captured segment
-of speech, never continuously.
+dependencies outside the standard library, listening to a single microphone
+stream. Linux out of the box, macOS and Windows with two config lines.
+
+Idle cost is one `max()` per 16 ms of audio — about 0.3% of a core and 16 MB of
+RAM. Speech recognition only ever runs on a captured segment of speech, never
+continuously.
 
 ```
                      ┌── loud spike, then another 0.1–0.7 s later ──→ "clap"
@@ -41,8 +43,8 @@ exec my-real-command
 
 ## Requirements
 
-- **PipeWire** — `pw-record` and `pw-play`, already present on most current Linux desktops
-- **Python 3.8+** — standard library only
+- **Python 3.8+** — standard library only, no pip install
+- **a recorder and a player** — `pw-record` and `pw-play` on Linux by default, already present on most current desktops. Both are swappable, see [Other platforms](#other-platforms)
 - **systemd user session** — for the supplied service file; running `jarvis` by hand works too
 - *(optional)* a speech-to-text engine, for the wake phrase. Without one, claps still work and the phrase quietly turns itself off.
 - *(optional)* [uv](https://docs.astral.sh/uv/) for the spoken reply, which is rendered by [piper](https://github.com/OHF-Voice/piper1-gpl)
@@ -171,7 +173,8 @@ Check these in order — the first two account for nearly everything.
 1. **Is the microphone muted?** `wpctl get-volume @DEFAULT_AUDIO_SOURCE@`. A
    muted source delivers digital silence, and every symptom looks like a bug in
    the detector. Many laptops have a dedicated mic-mute key that is easy to hit
-   by accident. `jarvis --doctor` calls this out.
+   by accident. `jarvis --doctor` calls this out, and after a solid minute of
+   perfectly zero samples the running service says so too.
 2. **Is the input gain saturated?** Laptop mics clip badly above roughly 25%.
    Past that, every frame pegs at full scale, the background estimate climbs to
    meet it, and nothing is ever loud enough to stand out. Counter-intuitively,
@@ -179,7 +182,129 @@ Check these in order — the first two account for nearly everything.
 3. **Is it listening to the right device?** PipeWire's default source can flip
    to a virtual or loopback input that carries no audio. Pin it:
    `pw-record --list-targets`, then `JARVIS_MIC=<name>`.
-4. **Read the log.** `journalctl --user -u jarvis -f`.
+4. **Read the log.** `journalctl --user -u jarvis -f` on Linux,
+   `/tmp/jarvis.log` under the launchd agent on macOS.
+
+Steps 1 to 3 are written with Linux tooling; the underlying causes are the same
+everywhere, checked through the sound settings of your own platform.
+
+## Other platforms
+
+Only two pieces of jarvis are platform-specific: what records the microphone
+and what plays a wav. Both are config values, so the rest — detection, matching,
+the action, the guard — is the same everywhere.
+
+The recorder must write **raw signed 16-bit mono PCM at 16000 Hz to stdout**,
+and the player must play `{wav}` and exit.
+
+### Linux
+
+Works as installed. PipeWire's `pw-record` and `pw-play` are the defaults, and
+`install.sh` sets up a systemd user service. On a PulseAudio-only system, swap
+in `parecord --rate=16000 --channels=1 --format=s16le` and `paplay {wav}`.
+
+### macOS
+
+`brew install ffmpeg`, then find your microphone's index:
+
+```sh
+ffmpeg -f avfoundation -list_devices true -i ""
+```
+
+In `~/.config/jarvis/config.env`:
+
+```ini
+JARVIS_REC_CMD=ffmpeg -hide_banner -loglevel error -f avfoundation -i :0 -ac 1 -ar 16000 -f s16le -
+JARVIS_PLAY_CMD=afplay {wav}
+```
+
+macOS has a speech synthesiser built in, so you do not need piper for the
+spoken reply — any audio file works, the extension is irrelevant:
+
+```sh
+say -o ~/.local/share/jarvis/greeting.aiff "Welcome home sir"
+```
+```ini
+JARVIS_GREET_WAV=~/.local/share/jarvis/greeting.aiff
+```
+
+Speech to text is `brew install whisper-cpp`, which provides `whisper-cli`.
+
+**Run `jarvis` once from Terminal by hand before setting up autostart.** macOS
+gates microphone access per application, and that first run is what triggers
+the permission prompt. A background agent that has never been granted access
+just receives silence — which looks exactly like a broken detector. Check
+System Settings → Privacy & Security → Microphone if no prompt appears.
+
+There is no systemd, so autostart is a launchd agent at
+`~/Library/LaunchAgents/local.jarvis.plist`:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>local.jarvis</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>/Users/YOU/.local/bin/jarvis</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardErrorPath</key><string>/tmp/jarvis.log</string>
+</dict>
+</plist>
+```
+
+```sh
+launchctl load ~/Library/LaunchAgents/local.jarvis.plist
+```
+
+### Windows
+
+Two routes. **WSL2 is the easier one if you already use it** — follow the Linux
+instructions inside the distro — but microphone passthrough depends on your
+WSLg version and is the first thing to check if nothing triggers.
+
+Running natively works too, with Python from python.org and ffmpeg on `PATH`.
+List your inputs:
+
+```
+ffmpeg -list_devices true -f dshow -i dummy
+```
+
+In `%USERPROFILE%\.config\jarvis\config.env`:
+
+```ini
+JARVIS_REC_CMD=ffmpeg -hide_banner -loglevel error -f dshow -i audio="Microphone (Realtek(R) Audio)" -ac 1 -ar 16000 -f s16le -
+JARVIS_PLAY_CMD=ffplay -autoexit -nodisp -loglevel error {wav}
+```
+
+Commands run through `cmd.exe` rather than `sh`, so write `JARVIS_ACTION` and
+`JARVIS_GUARD` in its syntax:
+
+```ini
+JARVIS_ACTION=start "" "C:\Program Files\Some App\app.exe"
+JARVIS_GUARD=tasklist /fi "imagename eq app.exe" | findstr /i app.exe
+```
+
+Autostart is Task Scheduler. `pythonw` rather than `python` keeps a console
+window from appearing:
+
+```
+schtasks /create /tn jarvis /sc onlogon /tr "pythonw %%USERPROFILE%%\.local\bin\jarvis"
+```
+
+Windows has no desktop notification command here, so notifications print to the
+log instead — render a greeting wav and you get audio feedback either way.
+
+### A note on what is tested
+
+Linux with PipeWire is what this is developed and used on daily. The macOS and
+Windows recipes are each platform's standard tools wired into the same two
+config values; if one needs adjusting on your machine, open an issue and I will
+correct the docs.
 
 ## Development
 
