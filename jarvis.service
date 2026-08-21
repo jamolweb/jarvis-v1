@@ -1,0 +1,14 @@
+[Unit]
+Description=jarvis clap and wake-phrase trigger
+PartOf=graphical-session.target
+After=graphical-session.target pipewire.service
+Wants=pipewire.service
+
+[Service]
+ExecStart=%h/.local/bin/jarvis
+EnvironmentFile=-%h/.config/jarvis/config.env
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target
